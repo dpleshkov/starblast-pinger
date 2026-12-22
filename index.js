@@ -3,9 +3,11 @@
 
 const {WebSocket} = require("ws");
 const axios = require("axios");
+const {createHash} = require("crypto");
 
 const scriptRegex = /<script>([^]+?)<\/script>/g;
-const joinParamSearcher = /"ecp_verified".+?socket\.onopen\s*=.+?\.send.+?name:([^]+?),data:/;
+const joinParamSearcher = /(?:join\s*=\s*\{|\.send\(\s*JSON\.stringify\(\s*\{)\s*name:\s*([^,]+?),\s*data:/;
+const challengeWait = 3000;
 
 // parse string to value (if it's a JSON)
 const parseValue = function (str) {
@@ -37,7 +39,9 @@ const getJoinPacketName = async function () {
     gameScript = String(gameScript);
 
     // get the variable and its attribute name of join packet message [Process 2]
-    let joinPacketVariable = gameScript.match(joinParamSearcher)?.[1] ?? null;
+    let ecpIndex = gameScript.indexOf('"ecp_verified"');
+    let openIndex = ecpIndex < 0 ? -1 : gameScript.indexOf("socket.onopen", ecpIndex);
+    let joinPacketVariable = openIndex < 0 ? null : gameScript.slice(openIndex, openIndex + 4000).match(joinParamSearcher)?.[1] ?? null;
 
     if (joinPacketVariable == null) throw new Error("Failed to get join message packet name. Please contact dankdmitron#5029 if this happens. [Process 2]");
 
@@ -47,10 +51,10 @@ const getJoinPacketName = async function () {
     } catch (e) {
     }
 
-    let [obfVar, obfAttr, ...notUsed] = String(joinPacketVariable).split(".");
+    let [obfVar, obfAttr, ...notUsed] = String(joinPacketVariable).split(".").map(e => e.replace(/\$/g, "\\$"));
 
     // search through script to get value of it [Process 3]
-    let joinPacketName = gameScript.match(new RegExp(obfVar + "=.+?" + obfAttr + ":([^]+?),([lI10O]{5}:|\})"))?.[1];
+    let joinPacketName = gameScript.match(new RegExp("[^\\w$.]" + obfVar + "=\\{[^}]*?" + obfAttr + ":([^,}]+)"))?.[1];
 
     try {
         if (joinPacketName == null) throw "null";
@@ -58,6 +62,29 @@ const getJoinPacketName = async function () {
     } catch (e) {
         throw new Error("Failed to get join message packet name. Please contact dankdmitron#5029 if this happens. [Process 3]");
     }
+}
+
+const zeroBits = function (buffer) {
+    let bits = 0;
+    for (let byte of buffer) {
+        if (byte !== 0) return bits + Math.clz32(byte) - 24;
+        bits += 8;
+    }
+    return bits;
+}
+
+const solveChallenge = function (challenge) {
+    return new Promise(resolve => {
+        let prefix = challenge.c + ":", difficulty = challenge.d | 0, n = 0;
+        if (difficulty <= 0) return resolve(0);
+        let search = function () {
+            for (let end = n + 20000; n < end; n++) {
+                if (zeroBits(createHash("sha256").update(prefix + n).digest()) >= difficulty) return resolve(n);
+            }
+            setImmediate(search);
+        }
+        search();
+    });
 }
 
 // converts link into game and server address
@@ -130,23 +157,38 @@ const getSystemInfo = function (url = String(), options = {
                             closeSocket(socket)
                         }
                     }
-                    let generalTimeout = setTimeout(setError, options.timeout, "Connection timed out"), playersTimeout;
+                    let generalTimeout = setTimeout(setError, options.timeout, "Connection timed out"), playersTimeout, challengeTimeout;
+                    let joinMessage = {
+                        name: info.joinPacketName, data: {
+                            player_name: "starblast-pinger",
+                            hue: Math.floor(Math.random() * 360),
+                            preferred: info.id,
+                            bonus: true,
+                            create: false
+                        }
+                    }, joined = false, challenged = false;
+                    let join = function () {
+                        if (joined || socket.__CLOSED__) return;
+                        joined = true;
+                        clearTimeout(challengeTimeout);
+                        socket.send(JSON.stringify(joinMessage));
+                    }
                     socket.on('open', function () {
-                        socket.send(JSON.stringify({
-                            name: info.joinPacketName, data: {
-                                player_name: "starblast-pinger",
-                                hue: Math.floor(Math.random() * 360),
-                                preferred: info.id,
-                                bonus: true,
-                                create: false
-                            }
-                        }));
+                        challengeTimeout = setTimeout(join, challengeWait);
                     });
                     socket.on('message', function (message, isBinary) {
                         if (socket.__CLOSED__) return socket.close();
                         if (!isBinary) try {
                             let data = JSON.parse(message.toString());
-                            if (data.name === "welcome") {
+                            if (data.name === "challenge") {
+                                if (challenged || joined || data.data == null) return;
+                                challenged = true;
+                                clearTimeout(challengeTimeout);
+                                solveChallenge(data.data).then(n => {
+                                    joinMessage.data.pow = {c: data.data.c, n};
+                                    join();
+                                });
+                            } else if (data.name === "welcome") {
                                 clearInterval(generalTimeout);
                                 output = data.data;
                                 if (options.players) {
